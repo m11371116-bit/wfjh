@@ -1,0 +1,444 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, updateDoc, onSnapshot } from 'firebase/firestore';
+
+// --- 全局變數和 Firebase 設置 ---
+// 這些變數由 Canvas 環境提供
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'jigsaw-ii-default-app';
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const roomPath = `artifacts/${appId}/public/data/jigsawII_rooms/room_101`;
+
+// 課程內容設定（預設為四個主題，用於模擬分組）
+const defaultSubtopics = [
+    "A. 氣候變遷原因 (Causes)",
+    "B. 經濟與社會影響 (Impacts)",
+    "C. 減緩與調適策略 (Solutions)",
+    "D. 國際政策與合作 (Policy)"
+];
+
+// --- Firebase 初始化與身份驗證 Hook ---
+const useFirebase = () => {
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState(null);
+
+    useEffect(() => {
+        try {
+            const app = initializeApp(firebaseConfig);
+            const authInstance = getAuth(app);
+            const dbInstance = getFirestore(app);
+
+            setAuth(authInstance);
+            setDb(dbInstance);
+
+            const unsubscribe = onAuthStateChanged(authInstance, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                    setLoading(false);
+                } else {
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(authInstance, initialAuthToken);
+                        } else {
+                            // 匿名登入作為未提供 Token 的替代方案
+                            await signInAnonymously(authInstance);
+                        }
+                    } catch (e) {
+                        console.error("Firebase 登入失敗:", e);
+                        setError("無法完成用戶身份驗證。");
+                        setLoading(false);
+                        setUserId(crypto.randomUUID()); // 使用隨機ID作為訪客
+                    }
+                }
+            });
+
+            return () => unsubscribe();
+        } catch (e) {
+            console.error("Firebase 初始化失敗:", e);
+            setError("Firebase 配置錯誤。");
+            setLoading(false);
+            setUserId(crypto.randomUUID());
+        }
+    }, []);
+
+    return { db, auth, userId, loading, error };
+};
+
+// --- 主要應用程式元件 ---
+
+const App = () => {
+    const { db, userId, loading: authLoading, error: authError } = useFirebase();
+    const [room, setRoom] = useState(null);
+    const [userName, setUserName] = useState('');
+    const [isRegistered, setIsRegistered] = useState(false);
+    const [currentExpertNote, setCurrentExpertNote] = useState('');
+    const [isSaving, setIsSaving] = useState(false);
+    const [snackbar, setSnackbar] = useState(null);
+
+    const roomDocRef = db ? doc(db, roomPath) : null;
+
+    // 提示訊息顯示
+    const showSnackbar = (message, type = 'success') => {
+        setSnackbar({ message, type });
+        setTimeout(() => setSnackbar(null), 3000);
+    };
+
+    // 1. 數據監聽 (onSnapshot)
+    useEffect(() => {
+        if (!db || authLoading) return;
+
+        const unsubscribe = onSnapshot(roomDocRef, (docSnap) => {
+            if (docSnap.exists()) {
+                const data = docSnap.data();
+                setRoom(data);
+
+                // 檢查用戶是否已註冊
+                const currentUser = data.users.find(u => u.id === userId);
+                if (currentUser) {
+                    setUserName(currentUser.name);
+                    setIsRegistered(true);
+                    // 設定專家筆記編輯器的內容
+                    const note = data.expertNotes[currentUser.expertTopic] || '';
+                    setCurrentExpertNote(note);
+                } else {
+                    setIsRegistered(false);
+                }
+
+            } else {
+                // 如果房間不存在，嘗試初始化
+                initializeRoom();
+            }
+        }, (error) => {
+            console.error("Firestore 監聽失敗:", error);
+        });
+
+        return () => unsubscribe();
+    }, [db, userId, authLoading]);
+
+    // 2. 房間初始化
+    const initializeRoom = async () => {
+        if (!db) return;
+        const initialRoom = {
+            title: "【Jigsaw II 示範課程】全球暖化議題探討",
+            subtopics: defaultSubtopics,
+            users: [],
+            expertNotes: defaultSubtopics.reduce((acc, topic) => ({ ...acc, [topic]: `這是關於 ${topic} 的專家協作區。請在這裡共同整理精華筆記。\n\n目前參與的專家有：\n- ${userName || '待加入'}` }), {})
+        };
+        try {
+            await setDoc(roomDocRef, initialRoom);
+            showSnackbar("課程已初始化。", 'success');
+        } catch (e) {
+            console.error("初始化房間失敗:", e);
+            showSnackbar("初始化房間失敗！", 'error');
+        }
+    };
+
+    // 3. 用戶註冊/加入課程
+    const handleRegister = async (e) => {
+        e.preventDefault();
+        if (!db || !room || !userName.trim()) return;
+
+        const topicCount = room.subtopics.length;
+        const groupSize = 4; // 預設原小組大小
+        
+        // 簡單的分組邏輯：根據用戶總數和主題數量來分配 Home Group ID 和 Expert Topic
+        const newUserIndex = room.users.length;
+        const homeGroupId = `H${Math.floor(newUserIndex / topicCount) + 1}`;
+        const expertTopic = room.subtopics[newUserIndex % topicCount];
+
+        const newUser = {
+            id: userId,
+            name: userName.trim(),
+            homeGroupId: homeGroupId,
+            expertTopic: expertTopic,
+            joinedAt: new Date().toISOString()
+        };
+
+        const updatedUsers = [...room.users, newUser];
+
+        try {
+            await updateDoc(roomDocRef, { users: updatedUsers });
+            showSnackbar(`成功加入！您的主題是 ${expertTopic}`, 'success');
+        } catch (e) {
+            console.error("註冊用戶失敗:", e);
+            showSnackbar("加入課程失敗！", 'error');
+        }
+    };
+
+    // 4. 專家筆記實時更新
+    const updateExpertNote = useCallback(async (newNote) => {
+        if (!db || !isRegistered || !room || isSaving) return;
+        
+        const currentUser = room.users.find(u => u.id === userId);
+        if (!currentUser) return;
+
+        setIsSaving(true);
+        const expertTopic = currentUser.expertTopic;
+
+        try {
+            await updateDoc(roomDocRef, {
+                [`expertNotes.${expertTopic}`]: newNote
+            });
+            // 由於 onSnapshot 會更新 state，這裡不需要手動更新 currentExpertNote
+        } catch (e) {
+            console.error("更新專家筆記失敗:", e);
+            // 這裡不顯示 Snackbar 以免影響協作流暢度，僅記錄錯誤
+        } finally {
+            setIsSaving(false);
+        }
+    }, [db, isRegistered, room, userId, isSaving, roomDocRef]);
+    
+    // 設置 Debounced 函數來限制寫入頻率 (每 1000ms 最多執行一次)
+    const debounce = (func, delay) => {
+        let timeout;
+        return (...args) => {
+            clearTimeout(timeout);
+            timeout = setTimeout(() => func.apply(this, args), delay);
+        };
+    };
+
+    const debouncedUpdateNote = useCallback(
+        debounce((newNote) => updateExpertNote(newNote), 1000),
+        [updateExpertNote]
+    );
+
+    const handleNoteChange = (e) => {
+        const newNote = e.target.value;
+        setCurrentExpertNote(newNote);
+        debouncedUpdateNote(newNote);
+    };
+
+    // --- 輔助函式與狀態顯示 ---
+
+    if (authLoading) {
+        return (
+            <div className="flex items-center justify-center h-screen bg-gray-100">
+                <div className="text-xl font-semibold text-indigo-600">載入中... (Loading Firebase)</div>
+            </div>
+        );
+    }
+
+    if (authError) {
+        return (
+            <div className="flex items-center justify-center h-screen bg-red-100 text-red-700">
+                <div className="p-6 rounded-lg shadow-lg">錯誤：{authError}</div>
+            </div>
+        );
+    }
+
+    // 獲取當前用戶資訊
+    const currentUser = room?.users.find(u => u.id === userId);
+    const expertPeers = currentUser ? room.users.filter(u => u.expertTopic === currentUser.expertTopic && u.id !== userId) : [];
+    const homeGroupPeers = currentUser ? room.users.filter(u => u.homeGroupId === currentUser.homeGroupId && u.id !== userId) : [];
+
+    // --- 未註冊介面 ---
+    if (!isRegistered || !room) {
+        return (
+            <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
+                <div className="w-full max-w-md bg-white p-8 rounded-xl shadow-2xl">
+                    <h1 className="text-3xl font-bold text-indigo-700 mb-6 text-center">{room?.title || "Jigsaw II 協作課程"}</h1>
+                    <p className="text-sm text-gray-500 mb-4">用戶 ID: <span className="font-mono text-xs">{userId}</span></p>
+                    <h2 className="text-xl font-semibold mb-4 text-gray-700">加入課程</h2>
+                    <form onSubmit={handleRegister} className="space-y-4">
+                        <input
+                            type="text"
+                            placeholder="請輸入您的名稱 (如: 陳大明)"
+                            value={userName}
+                            onChange={(e) => setUserName(e.target.value)}
+                            className="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150"
+                            required
+                        />
+                        <button
+                            type="submit"
+                            className="w-full bg-indigo-600 text-white p-3 rounded-lg font-semibold hover:bg-indigo-700 transition duration-200 shadow-md"
+                            disabled={!userName.trim() || !db}
+                        >
+                            開始您的學習旅程
+                        </button>
+                    </form>
+                    <p className="mt-4 text-xs text-gray-500 text-center">
+                        系統將自動為您分配原小組與專家主題。
+                    </p>
+                </div>
+                {snackbar && <Snackbar message={snackbar.message} type={snackbar.type} />}
+            </div>
+        );
+    }
+
+    // --- 協作儀表板介面 ---
+    return (
+        <div className="min-h-screen bg-gray-100 p-4 sm:p-8 font-inter">
+            {/* 頂部標頭 */}
+            <header className="mb-8 p-4 bg-white rounded-xl shadow-lg">
+                <h1 className="text-3xl font-extrabold text-indigo-700">{room.title}</h1>
+                <p className="text-sm text-gray-500 mt-1">協作學習模式：**拼圖法第二式 (Jigsaw II)**</p>
+                <div className="mt-3 text-xs text-gray-600 border-t pt-2">
+                    <span className="font-semibold">您的名稱: </span>{currentUser.name} (ID: {currentUser.id})
+                </div>
+            </header>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                {/* 左側：儀表板與小組資訊 */}
+                <div className="lg:col-span-1 space-y-6">
+                    {/* 您的角色卡片 */}
+                    <RoleCard
+                        title="您的角色與任務"
+                        expertTopic={currentUser.expertTopic}
+                        homeGroupId={currentUser.homeGroupId}
+                    />
+
+                    {/* 專家小組成員 */}
+                    <PeerListCard
+                        title={`專家小組成員 (${currentUser.expertTopic})`}
+                        peers={expertPeers}
+                        emptyMessage="您是此主題的唯一專家，請開始建立筆記！"
+                        color="bg-green-100 text-green-700"
+                    />
+
+                    {/* 原小組成員 */}
+                    <PeerListCard
+                        title={`原小組成員 (${currentUser.homeGroupId})`}
+                        peers={homeGroupPeers}
+                        emptyMessage="原小組成員尚未全部加入。"
+                        color="bg-blue-100 text-blue-700"
+                    />
+                </div>
+
+                {/* 右側：核心協作區 */}
+                <div className="lg:col-span-2 space-y-6">
+                    {/* 專家協作筆記區 (Expert Zone) */}
+                    <ExpertNoteEditor
+                        expertTopic={currentUser.expertTopic}
+                        noteContent={currentExpertNote}
+                        onNoteChange={handleNoteChange}
+                        isSaving={isSaving}
+                    />
+                    
+                    {/* 教學進度概覽 (Home Group Zone Simulation) */}
+                    <TeachingProgress
+                        allTopics={room.subtopics}
+                        currentUserTopic={currentUser.expertTopic}
+                    />
+                </div>
+            </div>
+
+            {snackbar && <Snackbar message={snackbar.message} type={snackbar.type} />}
+        </div>
+    );
+};
+
+// --- 子元件 ---
+
+// 角色資訊卡
+const RoleCard = ({ title, expertTopic, homeGroupId }) => (
+    <div className="bg-white p-6 rounded-xl shadow-lg border-t-4 border-indigo-500">
+        <h2 className="text-xl font-bold text-gray-800 mb-4">{title}</h2>
+        <div className="space-y-3">
+            <div className="p-3 bg-green-50 rounded-lg border border-green-200">
+                <p className="text-sm font-semibold text-green-600">專家主題 (Expert Topic)</p>
+                <p className="text-lg font-extrabold text-green-800">{expertTopic}</p>
+            </div>
+            <div className="p-3 bg-blue-50 rounded-lg border border-blue-200">
+                <p className="text-sm font-semibold text-blue-600">原小組 (Home Group)</p>
+                <p className="text-lg font-extrabold text-blue-800">{homeGroupId}</p>
+            </div>
+        </div>
+        <p className="text-xs text-gray-500 mt-4">您的任務是精熟您的專家主題，並在原小組中教導您的組員。</p>
+    </div>
+);
+
+// 成員列表卡片
+const PeerListCard = ({ title, peers, emptyMessage, color }) => (
+    <div className={`bg-white p-5 rounded-xl shadow-lg ${color.replace('bg-', 'border-t-4 border-')}`}>
+        <h2 className="text-lg font-bold text-gray-800 mb-3">{title}</h2>
+        {peers.length === 0 ? (
+            <p className="text-sm italic text-gray-500">{emptyMessage}</p>
+        ) : (
+            <ul className="space-y-2">
+                {peers.map(peer => (
+                    <li key={peer.id} className="flex items-center space-x-2 p-2 rounded-lg bg-gray-50 hover:bg-gray-100 transition duration-150">
+                        <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 text-indigo-500" viewBox="0 0 20 20" fill="currentColor">
+                            <path fillRule="evenodd" d="M10 9a3 3 0 100-6 3 3 0 000 6zm-7 9a7 7 0 1114 0H3z" clipRule="evenodd" />
+                        </svg>
+                        <span className="text-sm font-medium text-gray-700">{peer.name}</span>
+                        <span className="text-xs text-gray-400 truncate flex-grow text-right">{peer.id.substring(0, 8)}...</span>
+                    </li>
+                ))}
+            </ul>
+        )}
+    </div>
+);
+
+// 專家筆記編輯器
+const ExpertNoteEditor = ({ expertTopic, noteContent, onNoteChange, isSaving }) => (
+    <div className="bg-white p-6 rounded-xl shadow-2xl border-t-4 border-green-500">
+        <h2 className="text-2xl font-bold text-gray-800 mb-2">專家協作筆記區</h2>
+        <p className="text-sm text-gray-600 mb-4">主題：<span className="font-semibold text-green-700">{expertTopic}</span></p>
+        
+        <textarea
+            value={noteContent}
+            onChange={onNoteChange}
+            placeholder="在這裡與您的專家組員共同編輯筆記和教案大綱..."
+            className="w-full h-80 p-4 border-2 border-gray-200 rounded-lg focus:ring-green-500 focus:border-green-500 transition duration-150 text-base resize-y"
+        />
+        
+        <div className="flex justify-between items-center mt-3">
+            <p className={`text-sm font-medium ${isSaving ? 'text-orange-500' : 'text-green-600'}`}>
+                {isSaving ? '正在儲存中...' : '已同步更新到雲端'}
+            </p>
+            <p className="text-xs text-gray-500">與所有主題專家實時共享</p>
+        </div>
+    </div>
+);
+
+// 教學進度概覽（模擬 Home Group 流程）
+const TeachingProgress = ({ allTopics, currentUserTopic }) => (
+    <div className="bg-white p-6 rounded-xl shadow-2xl border-t-4 border-blue-500">
+        <h2 className="text-2xl font-bold text-gray-800 mb-4">原小組教學進度概覽</h2>
+        <p className="text-sm text-gray-600 mb-4">請確保所有主題都被組員教導完畢。</p>
+        
+        <div className="space-y-3">
+            {allTopics.map((topic) => {
+                const isCurrent = topic === currentUserTopic;
+                const status = isCurrent ? '您的任務' : '待組員教導';
+                const statusClass = isCurrent ? 'bg-indigo-100 border-indigo-400' : 'bg-gray-100 border-gray-300';
+                
+                return (
+                    <div key={topic} className={`p-4 rounded-lg border-l-4 shadow-sm transition duration-200 ${statusClass}`}>
+                        <div className="flex justify-between items-center">
+                            <span className={`font-semibold ${isCurrent ? 'text-indigo-800' : 'text-gray-700'}`}>{topic}</span>
+                            <span className={`text-xs font-bold px-3 py-1 rounded-full ${isCurrent ? 'bg-indigo-500 text-white' : 'bg-gray-300 text-gray-700'}`}>
+                                {status}
+                            </span>
+                        </div>
+                        {isCurrent && (
+                            <p className="text-xs text-indigo-600 mt-1">請在專家區完成筆記後，準備向組員教導此主題。</p>
+                        )}
+                    </div>
+                );
+            })}
+        </div>
+
+        <button className="w-full mt-6 bg-blue-600 text-white p-3 rounded-lg font-semibold hover:bg-blue-700 transition duration-200 shadow-md">
+            模擬：進行個人測驗與評量 (Jigsaw II 最終步驟)
+        </button>
+    </div>
+);
+
+// 提示條元件
+const Snackbar = ({ message, type }) => {
+    const baseClasses = "fixed bottom-5 right-5 p-4 rounded-lg shadow-xl text-white font-semibold transition-opacity duration-300";
+    const colorClasses = type === 'success' ? 'bg-green-500' : 'bg-red-500';
+
+    return (
+        <div className={`${baseClasses} ${colorClasses}`}>
+            {message}
+        </div>
+    );
+};
+
+export default App;
